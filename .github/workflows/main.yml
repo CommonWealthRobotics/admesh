@@ -103,6 +103,10 @@ jobs:
 
     steps:
     - uses: actions/checkout@v6
+      with:
+        # Full history + tags so "git describe" can resolve the version for
+        # artifact names.
+        fetch-depth: 0
 
     - name: Install mingw-w64 (Windows cross-compile)
       if: matrix.system_name == 'Windows'
@@ -180,13 +184,15 @@ jobs:
     - name: Set artifact vars
       id: vars
       shell: bash
-      run: echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+      # Version string for artifact names: the tag (e.g. v1.0.0-beta.1) on a tagged
+      # build, otherwise <tag>-<n>-g<sha>, or a bare short SHA if no tag is reachable.
+      run: echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
 
     - name: Upload artifacts
       if: matrix.upload
       uses: actions/upload-artifact@v4
       with:
-        name: admesh-${{ matrix.name }}-${{ steps.vars.outputs.sha_short }}
+        name: admesh-${{ matrix.name }}-${{ steps.vars.outputs.version }}
         if-no-files-found: error
         # Per-platform globs; each platform matches its own subset (admesh /
         # admesh.exe plus the shared library), non-matching globs are skipped.
@@ -196,3 +202,43 @@ jobs:
           ${{github.workspace}}/build/libadmesh.so*
           ${{github.workspace}}/build/libadmesh*.dylib
           ${{github.workspace}}/build/libadmesh.dll
+
+  # On a tag push, collect every platform's build artifacts and publish them as a
+  # GitHub Release with one archive per platform attached.
+  release:
+    name: release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      # Required so GITHUB_TOKEN can create the release.
+      contents: write
+    steps:
+    - name: Download all build artifacts
+      uses: actions/download-artifact@v4
+      with:
+        # No name -> download every artifact from this run, each into its own
+        # subdirectory (admesh-<platform>-<version>/...).
+        path: dist
+
+    - name: Package one archive per platform
+      shell: bash
+      run: |
+        mkdir -p release
+        cd dist
+        for d in */; do
+          name="${d%/}"
+          ( cd "$d" && zip -r "$GITHUB_WORKSPACE/release/${name}.zip" . )
+        done
+        ls -l "$GITHUB_WORKSPACE/release"
+
+    - name: Publish GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ github.ref_name }}
+        name: ADMesh ${{ github.ref_name }}
+        # Tags containing a hyphen are semver pre-releases (e.g. -beta.1, -rc.1).
+        prerelease: ${{ contains(github.ref_name, '-') }}
+        generate_release_notes: true
+        fail_on_unmatched_files: true
+        files: release/*.zip

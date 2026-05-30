@@ -7,71 +7,109 @@ on:
 jobs:
   build:
 
-    name: ${{ matrix.name }}-build-and-test
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     strategy:
+      # Don't cancel the other platforms when one fails.
+      fail-fast: false
       matrix:
-        name: [ubuntu-latest-g++]
         include:
-          - name: ubuntu-latest-g++
+          # ---- Linux x86_64 (native) — full test suite + sanitizers ----
+          - name: linux-x86_64-gcc
             os: ubuntu-latest
             cc: gcc
             cflags: ""
             linker_flags: ""
-            systemname: Linux
             build_type: Release
-          - name: ubuntu-latest-g++-asan
+            run_tests: true
+            upload: true
+          - name: linux-x86_64-gcc-asan
             os: ubuntu-latest
             cc: gcc
             cflags: "-fno-omit-frame-pointer -fsanitize=address"
             linker_flags: "-fno-omit-frame-pointer -fsanitize=address"
-            systemname: Linux
             build_type: Debug
-          - name: ubuntu-latest-g++-ubsan
+            run_tests: true
+          - name: linux-x86_64-gcc-ubsan
             os: ubuntu-latest
             cc: gcc
             cflags: "-fsanitize=undefined"
             linker_flags: ""
-            systemname: Linux
             build_type: Debug
-          - name: ubuntu-latest-clang
+            run_tests: true
+          - name: linux-x86_64-clang
             os: ubuntu-latest
             cc: clang
             cflags: ""
             linker_flags: ""
-            systemname: Linux
             build_type: Release
-          - name: ubuntu-latest-clang-asan
+            run_tests: true
+          - name: linux-x86_64-clang-asan
             os: ubuntu-latest
             cc: clang
             cflags: "-fno-omit-frame-pointer -fsanitize=address"
             linker_flags: "-fno-omit-frame-pointer -fsanitize=address"
-            systemname: Linux
             build_type: Debug
-          - name: ubuntu-latest-clang-ubsan
+            run_tests: true
+          - name: linux-x86_64-clang-ubsan
             os: ubuntu-latest
             cc: clang
             cflags: "-fsanitize=undefined"
             linker_flags: ""
-            systemname: Linux
             build_type: Debug
-          - name: windows-mingw64
+            run_tests: true
+
+          # ---- Linux aarch64 (native ARM runner) ----
+          - name: linux-aarch64-gcc
+            os: ubuntu-24.04-arm
+            cc: gcc
+            cflags: ""
+            linker_flags: ""
+            build_type: Release
+            smoke_test: true
+            upload: true
+
+          # ---- macOS, built on the Apple Silicon (arm64) runner ----
+          # arm64 is native; x86_64 is produced on the same runner by passing
+          # clang's "-arch x86_64" via CMAKE_OSX_ARCHITECTURES (the macOS SDK is
+          # universal, so no separate Intel runner is needed).
+          - name: macos-arm64-clang
+            os: macos-latest
+            cc: clang
+            cflags: ""
+            linker_flags: ""
+            build_type: Release
+            osx_arch: arm64
+            smoke_test: true
+            upload: true
+          - name: macos-x86_64-clang
+            os: macos-latest
+            cc: clang
+            cflags: ""
+            linker_flags: ""
+            build_type: Release
+            osx_arch: x86_64
+            upload: true
+
+          # ---- Windows x86_64 (mingw-w64 cross-compile on Linux) ----
+          - name: windows-x86_64-mingw
             os: ubuntu-latest
             cc: x86_64-w64-mingw32-gcc
             cflags: ""
             linker_flags: ""
-            systemname: Windows
+            system_name: Windows
             build_type: Release
+            upload: true
 
     steps:
     - uses: actions/checkout@v6
 
-    - name: install cross compile tools
-      if: contains(matrix.name, 'windows')
+    - name: Install mingw-w64 (Windows cross-compile)
+      if: matrix.system_name == 'Windows'
       run: sudo apt-get update && sudo apt-get install -y mingw-w64
 
-    - name: install clang
-      if: contains(matrix.name, 'clang')
+    - name: Install clang (Linux)
+      if: matrix.cc == 'clang' && runner.os == 'Linux'
       run: sudo apt-get update && sudo apt-get install -y clang
 
     - name: Create Build Environment
@@ -84,7 +122,24 @@ jobs:
       # access regardless of the host operating system
       shell: bash
       working-directory: ${{github.workspace}}/build
-      run: cmake $GITHUB_WORKSPACE -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_C_FLAGS="${{ matrix.cflags }}" -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.linker_flags }}" -DCMAKE_SYSTEM_NAME=${{ matrix.systemname }}
+      # CMAKE_SYSTEM_NAME is only set for cross-compilation (Windows/mingw); native
+      # builds auto-detect their host so they don't enter CMake's cross-compile mode.
+      # CMAKE_OSX_ARCHITECTURES passes clang's "-arch" so the arm64 macOS runner can
+      # also produce an x86_64 (Intel) binary.
+      run: |
+        EXTRA_CMAKE_ARGS=""
+        if [ -n "${{ matrix.system_name }}" ]; then
+          EXTRA_CMAKE_ARGS="$EXTRA_CMAKE_ARGS -DCMAKE_SYSTEM_NAME=${{ matrix.system_name }}"
+        fi
+        if [ -n "${{ matrix.osx_arch }}" ]; then
+          EXTRA_CMAKE_ARGS="$EXTRA_CMAKE_ARGS -DCMAKE_OSX_ARCHITECTURES=${{ matrix.osx_arch }}"
+        fi
+        cmake "$GITHUB_WORKSPACE" \
+          -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+          -DCMAKE_C_FLAGS="${{ matrix.cflags }}" \
+          -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.linker_flags }}" \
+          $EXTRA_CMAKE_ARGS
 
     - name: Build
       working-directory: ${{github.workspace}}/build
@@ -92,21 +147,52 @@ jobs:
       # Execute the build.  You can specify a specific target with "--target <NAME>"
       run: cmake --build . --parallel
 
+    # The test suite compares generated STL files byte-for-byte against golden
+    # reference files. Those references were generated on x86_64 Linux, and the
+    # ASCII output prints full float precision (% .8E). Transcendental math (the
+    # rotation tests) and FMA contraction are not bit-identical across libm
+    # implementations / architectures, so the byte-exact comparison only holds on
+    # the reference platform. Other platforms get a runtime smoke test instead.
     - name: Test
-      if: contains(matrix.systemname, 'Linux')
+      if: matrix.run_tests
       working-directory: ${{github.workspace}}/build
       shell: bash
       run: ctest --output-on-failure
 
+    - name: Smoke test (binary links & runs)
+      if: matrix.smoke_test
+      working-directory: ${{github.workspace}}/build
+      shell: bash
+      run: ./admesh --version
+
+    # Confirm the macOS build produced the requested architecture. This is the
+    # authoritative check for the x86_64 cross build, which can't be run natively
+    # on the arm64 runner.
+    - name: Verify macOS architecture
+      if: matrix.osx_arch
+      working-directory: ${{github.workspace}}/build
+      shell: bash
+      run: |
+        got=$(lipo -archs admesh)
+        echo "Requested: ${{ matrix.osx_arch }}   Built: $got"
+        test "$got" = "${{ matrix.osx_arch }}"
+
     - name: Set artifact vars
       id: vars
-      run: echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+      shell: bash
+      run: echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
-    - name: upload windows
-      if: contains(matrix.name, 'windows')
+    - name: Upload artifacts
+      if: matrix.upload
       uses: actions/upload-artifact@v4
       with:
-        name: admesh-${{ steps.vars.outputs.sha_short }}
+        name: admesh-${{ matrix.name }}-${{ steps.vars.outputs.sha_short }}
+        if-no-files-found: error
+        # Per-platform globs; each platform matches its own subset (admesh /
+        # admesh.exe plus the shared library), non-matching globs are skipped.
         path: |
+          ${{github.workspace}}/build/admesh
           ${{github.workspace}}/build/admesh.exe
+          ${{github.workspace}}/build/libadmesh.so*
+          ${{github.workspace}}/build/libadmesh*.dylib
           ${{github.workspace}}/build/libadmesh.dll

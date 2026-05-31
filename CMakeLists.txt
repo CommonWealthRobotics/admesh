@@ -35,7 +35,13 @@ set_target_properties(libadmesh PROPERTIES
   PREFIX ""
 )
 
-target_link_libraries(admesh libadmesh m)
+# Static archive of the same sources so the admesh CLI links self-contained:
+# no libadmesh.so/.dylib/.dll lookup at runtime when the binary is distributed
+# on its own (the shared libadmesh above is still built/installed for library users).
+add_library(admesh_static STATIC ${ADMESH_SRC_LIB})
+target_compile_definitions(admesh_static PUBLIC -DVERSION="${VERSION}")
+
+target_link_libraries(admesh admesh_static m)
 
 set (prefix ${CMAKE_INSTALL_PREFIX})
 set (exec_prefix ${CMAKE_INSTALL_FULL_BINDIR})

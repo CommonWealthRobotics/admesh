@@ -66,7 +66,6 @@ jobs:
             cflags: ""
             linker_flags: ""
             build_type: Release
-            smoke_test: true
             upload: true
 
           # ---- macOS, built on the Apple Silicon (arm64) runner ----
@@ -80,7 +79,6 @@ jobs:
             linker_flags: ""
             build_type: Release
             osx_arch: arm64
-            smoke_test: true
             upload: true
           - name: macos-x86_64-clang
             os: macos-latest
@@ -92,11 +90,13 @@ jobs:
             upload: true
 
           # ---- Windows x86_64 (mingw-w64 cross-compile on Linux) ----
+          # -static bakes in the mingw runtime so admesh.exe is fully self-contained
+          # (no libgcc/libwinpthread/libadmesh DLLs needed next to it).
           - name: windows-x86_64-mingw
             os: ubuntu-latest
             cc: x86_64-w64-mingw32-gcc
             cflags: ""
-            linker_flags: ""
+            linker_flags: "-static"
             system_name: Windows
             build_type: Release
             upload: true
@@ -163,8 +163,12 @@ jobs:
       shell: bash
       run: ctest --output-on-failure
 
-    - name: Smoke test (binary links & runs)
-      if: matrix.smoke_test
+    # Run the freshly built executable and print its version. Native on Linux and
+    # macOS arm64; macOS x86_64 runs through Rosetta on the arm64 runner. The
+    # cross-compiled Windows .exe can't run on the Linux host, so it's smoke-tested
+    # on a real Windows runner in the separate "windows-smoke" job below.
+    - name: Smoke test (run executable, print version)
+      if: matrix.system_name != 'Windows'
       working-directory: ${{github.workspace}}/build
       shell: bash
       run: ./admesh --version
@@ -203,11 +207,33 @@ jobs:
           ${{github.workspace}}/build/libadmesh*.dylib
           ${{github.workspace}}/build/libadmesh.dll
 
+  # The Windows .exe is cross-compiled on Linux and can't run there, so smoke-test
+  # it on a real Windows runner: download the artifact and run it (it's -static, so
+  # no DLLs need to sit beside it).
+  windows-smoke:
+    name: windows-smoke
+    needs: build
+    runs-on: windows-latest
+    steps:
+    - name: Download the Windows artifact
+      uses: actions/download-artifact@v4
+      with:
+        pattern: admesh-windows-x86_64-mingw-*
+        path: dist
+        merge-multiple: true
+
+    - name: Run admesh.exe --version
+      shell: bash
+      run: |
+        exe=$(find dist -name admesh.exe | head -1)
+        echo "Running: $exe"
+        "$exe" --version
+
   # On a tag push, collect every platform's build artifacts and publish them as a
   # GitHub Release with one archive per platform attached.
   release:
     name: release
-    needs: build
+    needs: [build, windows-smoke]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -228,6 +254,9 @@ jobs:
         cd dist
         for d in */; do
           name="${d%/}"
+          # upload/download-artifact strips the Unix executable bit; restore it
+          # so the zipped (and later unzipped) binary stays runnable.
+          [ -f "$d/admesh" ] && chmod +x "$d/admesh"
           ( cd "$d" && zip -r "$GITHUB_WORKSPACE/release/${name}.zip" . )
         done
         ls -l "$GITHUB_WORKSPACE/release"
